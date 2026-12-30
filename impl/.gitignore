@@ -1,0 +1,6 @@
+# Compiled Go test / benchmark binaries and temporary WAL logs
+*.test
+*.exe
+*.out
+*.wal
+tv2x_bench_*

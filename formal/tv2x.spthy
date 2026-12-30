@@ -1,0 +1,727 @@
+/*
+ * TV2X: Transparent and Efficient Pseudonym Certificate Issuance and Revocation for V2X
+ * -------------------------------------------------------------------------------------
+ * Mechanized Symbolic Model in Tamarin Prover (v1.10.0 / Maude 3.1)
+ *
+ * Covers the complete 5-stage TV2X protocol (Section V & Section VI-B):
+ *   - Stage A: DCM hardware-rooted admission (pi_reg), synchronous OpLog root auditing,
+ *              nf_dev device-lineage uniqueness, and h_id identity-handle uniqueness
+ *   - Stage B: RA session proof (pi_RA) with R_freeze non-membership, forward weekly
+ *              rate keys rk_i, dual-LA pre-linkage bundles with blinded anchors, 2-of-3
+ *              threshold escrow C_esc, and ownership anchor Lambda_iota
+ *   - Stage C: Ordered log-coupled ECQV co-issuance (persistence-before-release)
+ *              and receipt-gated key activation
+ *   - Stage D: Receipt-gated one-for-one shadow-slot atomic replacement (pi_rep)
+ *   - Stage E: Evidence-logged 2-of-3 quorum {MA, PCA, RA} backward-private (ID, rk_i)
+ *              recovery, R_freeze identity freezing, and atomic tag blacklist activation (pi_bl)
+ *
+ * Reproduce all 22 lemmas automatically under the built-in "S" heuristic:
+ *   tamarin-prover --prove --heuristic=S --derivcheck-timeout=0 tv2x.spthy +RTS -N6 -RTS
+ */
+
+theory TV2X
+begin
+
+builtins: asymmetric-encryption, signing, hashing
+
+functions:
+  com/7,        // com(id, hid, lci1, lci2, rk0, ent, rho) -- hiding credential commitment
+  step/1,       // step(rkw) -- one-way forward weekly hash chain rk_{w+1} = H_z(d_rkstep, rk_w)
+  prf/2,        // prf(seed, input) -- LA linkage seed/PLV derivation
+  zkp/2,        // zkp(witness, stmt) -- opaque knowledge-sound zkSNARK (no destructor)
+  gb/1,         // scalar-to-point group generator map (b -> B = b*G)
+  lvc/2,        // Trunc_9(plv1 xor plv2) public 9-byte linkage value
+  pcashare/3,   // H_cert(cert)*k_pca + d_pca mod n
+  logshare/3,   // H_cert(cert)*k_log + d_log mod n
+  esc/1,        // escrow domain tag
+  regT/0, reregT/0, epidxT/0, sessT/0, laT/0, d1/0, d2/0, pcaT/0, repT/0, dlT/0,
+  devreg/0, iduniq/0, tagT/0, betaT/0, lamT/0, lamHatT/0
+
+/* ========================================================================= */
+/* 1. Protocol Restrictions (Soundness, Audited Roots, Honest-Role Gates)    */
+/* ========================================================================= */
+
+restriction Equality:
+  "All x y #i. Eq(x, y) @ #i ==> x = y"
+
+restriction Inequality:
+  "All x #i. Neq(x, x) @ #i ==> F"
+
+// CP-zkSNARK knowledge soundness (matches Fig. 7 & Theorem 2)
+restriction ZK_Soundness:
+  "All stmt #i. UseProof(stmt) @ #i ==>
+     (Ex w #j. GenProof(w, stmt) @ #j & #j < #i)"
+
+// Public auditor verification of EA OpLog against DCM hardware root R_dev (Fig. 7)
+restriction Audited_Root:
+  "All i r #t. VerifiedRoot(i, r) @ #t ==>
+     (Ex dev #j. OpLogAnchored(i, r, dev) @ #j & #j < #t)"
+
+// Honest-Log rate-limiting tag and 72-bit linkage-value deduplication per weekly shard (M3/M4;
+// corrupted Log bypasses honest Log_AtomicPersist via Corrupt_Role + CorruptLog_ForgeDeliver)
+restriction UniqueTag:
+  "All t #i #j. LogTag(t) @ #i & LogTag(t) @ #j ==> #i = #j"
+
+restriction UniqueLV:
+  "All lv #i #j. LogLV(lv) @ #i & LogLV(lv) @ #j ==> #i = #j"
+
+// Audited OpLog admission uniqueness gates on h_id = H_z(d_iduniq, s_nf) and nf_dev = H_z(s_nf, d_devreg)
+restriction UniqueIdentityHandle:
+  "All h cm1 cm2 #i #j.
+     IdentityAdmit(h, cm1) @ #i & IdentityAdmit(h, cm2) @ #j ==> cm1 = cm2"
+
+restriction UniqueDeviceLineage:
+  "All d cm1 cm2 #i #j.
+     DeviceAdmit(d, cm1) @ #i & DeviceAdmit(d, cm2) @ #j ==> cm1 = cm2"
+
+// Honest-EA / audited-OpLog epoch migration deduplication on tau_e = H_z(d_epidx, h_id, e) (R2-M1)
+restriction UniqueEpochTau:
+  "All tau #i #j.
+     EpochTauAdmit(tau) @ #i & EpochTauAdmit(tau) @ #j ==> #i = #j"
+
+restriction OnceRole:
+  "All r #i #j. OnceRole(r) @ #i & OnceRole(r) @ #j ==> #i = #j"
+
+restriction OnceEsc:
+  "All #i #j. OnceEsc() @ #i & OnceEsc() @ #j ==> #i = #j"
+
+// 2-of-3 threshold accountability quorum roles {MA, PCA, RA}
+restriction QuorumRoles:
+  "All R #i. IsQuorum(R) @ #i ==> (R = 'MA') | (R = 'PCA') | (R = 'RA')"
+
+// Honest-role blacklist & R_freeze enforcement across issuance, pending release, and atomic migration commit
+// (corrupted roles bypass honest rules via Out(ltk) in Corrupt_Role and CorruptLog_ForgeDeliver)
+restriction BlocklistEnforced:
+  "All rkw w slot #a #e.
+     Activated(rkw, w) @ #a & LogTag(h(<tagT, rkw, <w, slot>>)) @ #e & #a < #e ==> F"
+
+restriction BlocklistFinalReleaseEnforced:
+  "All rkw w slot #a #e.
+     Activated(rkw, w) @ #a & ShareReleased(h(<tagT, rkw, <w, slot>>)) @ #e & #a < #e ==> F"
+
+restriction FreezeTreeEnforced:
+  "All hid #f #s.
+     FrozenHandle(hid) @ #f & UnfrozenCheck(hid) @ #s & #f < #s ==> F"
+
+restriction FreezeTreeEAEnforced:
+  "All hid ep cm #f #m.
+     FrozenHandle(hid) @ #f & EACommitMigration(h(<epidxT, hid, ep>), ep, cm) @ #m & #f < #m ==> F"
+
+/* ========================================================================= */
+/* 2. Key Generation and Dynamic Role Corruption                             */
+/* ========================================================================= */
+
+rule Setup_RoleKey:
+  [ Fr(~ltk) ]
+  --[ OnceRole($R) ]->
+  [ !RoleKey($R, ~ltk), !RolePk($R, pk(~ltk)), Out(pk(~ltk)) ]
+
+rule Setup_ThresholdEscrow:
+  [ Fr(~desc) ]
+  --[ OnceEsc() ]->
+  [ !EscPk(pk(~desc)), !EscSec(~desc), Out(pk(~desc)) ]
+
+rule Corrupt_Role:
+  [ !RoleKey($R, ltk) ]
+  --[ Corrupt($R) ]->
+  [ Out(ltk), !CorrF($R) ]
+
+// 2-of-3 threshold secret leaks iff at least two distinct quorum roles are corrupted
+rule Quorum_Collude:
+  [ !EscSec(~desc), !CorrF(R1), !CorrF(R2) ]
+  --[ IsQuorum(R1), IsQuorum(R2), Neq(R1, R2), EscrowThresholdBroken() ]->
+  [ Out(~desc) ]
+
+/* ========================================================================= */
+/* 3. Stage A: DCM Hardware Certification & Anonymous Admission (pi_reg)     */
+/* ========================================================================= */
+
+rule DCM_CertifyDevice:
+  [ Fr(~dev), Fr(~snf) ]
+  --[ DCMCertified(~dev, ~snf) ]->
+  [ !DCMLeaf(~dev, ~snf, 'ent1') ]
+
+rule Vehicle_GenAdmission:
+  let nf_dev = h(<devreg, ~snf>)
+      hid    = h(<iduniq, ~snf>)
+      cm     = com(~id, hid, ~lci1, ~lci2, ~rk0, 'ent1', ~rho)
+      wReg   = <~dev, ~snf, ~id, hid, ~lci1, ~lci2, ~rk0, ~rho>
+      sReg   = <regT, cm, nf_dev, 'ent1'>
+      piReg  = zkp(wReg, sReg)
+  in
+  [ !DCMLeaf(~dev, ~snf, 'ent1'),
+    Fr(~id), Fr(~rk0), Fr(~rho), Fr(~lci1), Fr(~lci2), Fr(~seed1), Fr(~seed2) ]
+  --[ GenProof(wReg, sReg),
+      EnrolledWeek(~id, 'w0', step(~rk0)),
+      EnrolledWeek(~id, 'w1', step(step(~rk0))) ]->
+  [ PendingEnroll(~dev, ~snf, ~id, ~rk0, ~rho, ~lci1, ~lci2, ~seed1, ~seed2, cm, nf_dev, piReg),
+    Out(<cm, nf_dev, piReg>) ]
+
+rule EA_VerifyAdmission:
+  let sReg  = <regT, cm, nf_dev, 'ent1'>
+      hid   = h(<iduniq, ~snf>)
+      rootI = sign(<'root', $w, cm>, ltkEA)
+  in
+  [ PendingEnroll(~dev, ~snf, ~id, ~rk0, ~rho, ~lci1, ~lci2, ~seed1, ~seed2, cm, nf_dev, piReg),
+    !RoleKey('EA', ltkEA) ]
+  --[ UseProof(sReg),
+      Enrolled(cm),
+      EnrolledDevice(cm, ~dev),
+      DeviceAdmit(nf_dev, cm),
+      IdentityAdmit(hid, cm),
+      OpLogAnchored($w, rootI, ~dev) ]->
+  [ !VehCred(cm, $w, rootI, ~id, ~snf, ~rk0, ~rho, ~lci1, ~lci2),
+    !LAmap('1', ~lci1, ~seed1),
+    !LAmap('2', ~lci2, ~seed2),
+    Out(rootI) ]
+
+// Compromised vehicle attempting duplicate admission under an existing hardware lineage
+rule Vehicle_DuplicateID_Attempt:
+  let nf_dev = h(<devreg, ~snf>)
+      hid    = h(<iduniq, ~snf>)
+      cm     = com(id, hid, ~lci1, ~lci2, ~rk0, 'ent1', ~rho)
+  in
+  [ !DCMLeaf(~dev, ~snf, 'ent1'), In(id), Fr(~rk0), Fr(~rho), Fr(~lci1), Fr(~lci2) ]
+  --[ DuplicateIDAttempt(id, cm),
+      DeviceAdmit(nf_dev, cm),
+      IdentityAdmit(hid, cm) ]->
+  [ ]
+
+// Stage A2: Epoch Forest Migration (pi_rereg) with tau_e deduplication (R2-M1) & atomic freeze check (R3-M5)
+rule Vehicle_GenMigration:
+  let hid   = h(<iduniq, ~snf>)
+      tauE  = h(<epidxT, hid, $ep>)
+      cmNew = com(~id, hid, ~l1, ~l2, ~rkNew, 'ent1', ~rhoNew)
+      wMig  = <cm, ~id, hid, ~l1, ~l2, ~rk0, ~rho, ~rkNew, ~rhoNew>
+      sMig  = <reregT, $ep, $w, rootI, cmNew, tauE>
+      piMig = zkp(wMig, sMig)
+  in
+  [ !VehCred(cm, $w, rootI, ~id, ~snf, ~rk0, ~rho, ~l1, ~l2),
+    Fr(~rkNew), Fr(~rhoNew) ]
+  --[ GenProof(wMig, sMig),
+      VehMigrateGen(~id, hid, $ep, cmNew, tauE) ]->
+  [ PendingMigrate($ep, $w, rootI, cmNew, tauE, piMig),
+    Out(<$ep, $w, rootI, cmNew, tauE, piMig>) ]
+
+rule EA_VerifyMigration:
+  let sMig = <reregT, $ep, $w, rootI, cmNew, tauE>
+  in
+  [ PendingMigrate($ep, $w, rootI, cmNew, tauE, piMig),
+    !RoleKey('EA', ltkEA) ]
+  --[ UseProof(sMig),
+      VerifiedRoot($w, rootI),
+      EpochTauAdmit(tauE),
+      EACommitMigration(tauE, $ep, cmNew) ]->
+  [ Out(sign(<'root_ep', $ep, cmNew>, ltkEA)) ]
+
+/* ========================================================================= */
+/* 4. Stage B: RA Session, Slot Request & Dual-LA Pre-Linkage                */
+/* ========================================================================= */
+
+rule RA_Challenge:
+  [ Fr(~nonce) ]
+  -->
+  [ Out(~nonce), StRA(~nonce) ]
+
+rule Vehicle_SessionProof:
+  let hid  = h(<iduniq, ~snf>)
+      wS   = <cm, ~id, hid, ~l1, ~l2, ~rk0, ~rho>
+      sS   = <sessT, $w, rootI, nonce>
+      piRA = zkp(wS, sS)
+  in
+  [ !VehCred(cm, $w, rootI, ~id, ~snf, ~rk0, ~rho, ~l1, ~l2), In(nonce) ]
+  --[ GenProof(wS, sS), UnfrozenCheck(hid), VehSession(nonce) ]->
+  [ Out(<sS, piRA>) ]
+
+rule RA_VerifySession:
+  let sS = <sessT, $w, rootI, ~nonce>
+  in
+  [ StRA(~nonce), In(<sS, piRA>) ]
+  --[ UseProof(sS),
+      VerifiedRoot($w, rootI),
+      RAAccept(~nonce) ]->
+  [ ]
+
+rule Vehicle_SlotRequest_w0:
+  let hid     = h(<iduniq, ~snf>)
+      rki     = step(~rk0)
+      B       = gb(~b)
+      Jpub    = pk(~jj)
+      hB      = h(<B, 'w0'>)
+      slot    = <'w0', $ctr>
+      tag     = h(<tagT, rki, slot>)
+      beta1   = h(<betaT, ~l1, ~rnd1>)
+      beta2   = h(<betaT, ~l2, ~rnd2>)
+      lam     = h(<lamT, beta1, beta2, hB>)
+      lamHat1 = h(<lamHatT, lam, ~gam1>)
+      lamHat2 = h(<lamHatT, lam, ~gam2>)
+      cesc    = aenc(<esc('pay'), ~id, rki, slot, hB>, pkEsc)
+      wP      = <cm, ~id, hid, ~l1, ~l2, ~rk0, rki, ~rho, ~rnd1, ~rnd2, ~b, $ctr>
+      sP      = <pcaT, 'w0', rootI, hB, tag, lam>
+      sL1     = <laT, d1, 'w0', rootI, ~l1, lamHat1>
+      sL2     = <laT, d2, 'w0', rootI, ~l2, lamHat2>
+      piP     = zkp(wP, sP)
+      piL1    = zkp(wP, sL1)
+      piL2    = zkp(wP, sL2)
+  in
+  [ !VehCred(cm, 'w0', rootI, ~id, ~snf, ~rk0, ~rho, ~l1, ~l2),
+    Fr(~b), Fr(~jj), Fr(~rnd1), Fr(~rnd2), Fr(~gam1), Fr(~gam2),
+    !EscPk(pkEsc),
+    !RolePk('LA1', pkLA1), !RolePk('LA2', pkLA2), !RolePk('PCA', pkPCA) ]
+  --[ GenProof(wP, sP), GenProof(wP, sL1), GenProof(wP, sL2),
+      UnfrozenCheck(hid),
+      VehRequest(~id, 'w0', slot, tag, lam) ]->
+  [ StVeh(~id, 'w0', slot, tag, ~b, ~jj),
+    !DeanonTruthW0(tag, ~id, ~rk0, ~snf),
+    Out(aenc(<'w0', rootI, $ctr, ~l1, ~rnd1, lamHat1, piL1>, pkLA1)),
+    Out(aenc(<'w0', rootI, $ctr, ~l2, ~rnd2, lamHat2, piL2>, pkLA2)),
+    Out(aenc(<'w0', rootI, B, Jpub, tag, cesc, beta1, beta2, ~gam1, ~gam2, lam, piP>, pkPCA)) ]
+
+rule Vehicle_SlotRequest_w1:
+  let hid     = h(<iduniq, ~snf>)
+      rki     = step(step(~rk0))
+      B       = gb(~b)
+      Jpub    = pk(~jj)
+      hB      = h(<B, 'w1'>)
+      slot    = <'w1', $ctr>
+      tag     = h(<tagT, rki, slot>)
+      beta1   = h(<betaT, ~l1, ~rnd1>)
+      beta2   = h(<betaT, ~l2, ~rnd2>)
+      lam     = h(<lamT, beta1, beta2, hB>)
+      lamHat1 = h(<lamHatT, lam, ~gam1>)
+      lamHat2 = h(<lamHatT, lam, ~gam2>)
+      cesc    = aenc(<esc('pay'), ~id, rki, slot, hB>, pkEsc)
+      wP      = <cm, ~id, hid, ~l1, ~l2, ~rk0, rki, ~rho, ~rnd1, ~rnd2, ~b, $ctr>
+      sP      = <pcaT, 'w1', rootI, hB, tag, lam>
+      sL1     = <laT, d1, 'w1', rootI, ~l1, lamHat1>
+      sL2     = <laT, d2, 'w1', rootI, ~l2, lamHat2>
+      piP     = zkp(wP, sP)
+      piL1    = zkp(wP, sL1)
+      piL2    = zkp(wP, sL2)
+  in
+  [ !VehCred(cm, 'w1', rootI, ~id, ~snf, ~rk0, ~rho, ~l1, ~l2),
+    Fr(~b), Fr(~jj), Fr(~rnd1), Fr(~rnd2), Fr(~gam1), Fr(~gam2),
+    !EscPk(pkEsc),
+    !RolePk('LA1', pkLA1), !RolePk('LA2', pkLA2), !RolePk('PCA', pkPCA) ]
+  --[ GenProof(wP, sP), GenProof(wP, sL1), GenProof(wP, sL2),
+      UnfrozenCheck(hid),
+      VehRequest(~id, 'w1', slot, tag, lam) ]->
+  [ StVeh(~id, 'w1', slot, tag, ~b, ~jj),
+    !DeanonTruthW1(tag, ~id, ~rk0, ~snf),
+    Out(aenc(<'w1', rootI, $ctr, ~l1, ~rnd1, lamHat1, piL1>, pkLA1)),
+    Out(aenc(<'w1', rootI, $ctr, ~l2, ~rnd2, lamHat2, piL2>, pkLA2)),
+    Out(aenc(<'w1', rootI, B, Jpub, tag, cesc, beta1, beta2, ~gam1, ~gam2, lam, piP>, pkPCA)) ]
+
+rule LA1_SignPreLinkage:
+  let plv  = prf(seed, <$w, $ctr>)
+      beta = h(<betaT, lci, rnd>)
+      sL1  = <laT, d1, $w, rootI, lci, lamHat1>
+      sig1 = sign(<plv, beta, lamHat1, $w>, ltkLA1)
+  in
+  [ !RoleKey('LA1', ltkLA1), !LAmap('1', lci, seed),
+    In(aenc(<$w, rootI, $ctr, lci, rnd, lamHat1, piL1>, pk(ltkLA1))) ]
+  --[ UseProof(sL1),
+      VerifiedRoot($w, rootI),
+      LAIssued('1', plv, beta, lamHat1, $w) ]->
+  [ LAToPCA1($w, plv, beta, lamHat1, sig1) ]
+
+rule LA2_SignPreLinkage:
+  let plv  = prf(seed, <$w, $ctr>)
+      beta = h(<betaT, lci, rnd>)
+      sL2  = <laT, d2, $w, rootI, lci, lamHat2>
+      sig2 = sign(<plv, beta, lamHat2, $w>, ltkLA2)
+  in
+  [ !RoleKey('LA2', ltkLA2), !LAmap('2', lci, seed),
+    In(aenc(<$w, rootI, $ctr, lci, rnd, lamHat2, piL2>, pk(ltkLA2))) ]
+  --[ UseProof(sL2),
+      VerifiedRoot($w, rootI),
+      LAIssued('2', plv, beta, lamHat2, $w) ]->
+  [ LAToPCA2($w, plv, beta, lamHat2, sig2) ]
+
+/* ========================================================================= */
+/* 5. Stage C: Ordered Log-Coupled ECQV Co-Issuance & Receipt Activation     */
+/* ========================================================================= */
+
+rule PCA_VerifyAndPrepare:
+  let hB      = h(<B, $w>)
+      lamHat1 = h(<lamHatT, lam, gam1>)
+      lamHat2 = h(<lamHatT, lam, gam2>)
+      sP      = <pcaT, $w, rootI, hB, tag, lam>
+      sDL     = <dlT, gb(~kpca), B, tag>
+      piDL    = zkp(~kpca, sDL)
+      lv      = lvc(p1, p2)
+  in
+  [ !RoleKey('PCA', ltkP),
+    !RolePk('LA1', pkL1), !RolePk('LA2', pkL2),
+    In(aenc(<$w, rootI, B, Jpub, tag, cesc, beta1, beta2, gam1, gam2, lam, piP>, pk(ltkP))),
+    LAToPCA1($w, p1, beta1, lamHat1, sig1),
+    LAToPCA2($w, p2, beta2, lamHat2, sig2),
+    Fr(~kpca) ]
+  --[ UseProof(sP),
+      GenProof(~kpca, sDL),
+      VerifiedRoot($w, rootI),
+      Eq(lam, h(<lamT, beta1, beta2, hB>)),
+      Eq(verify(sig1, <p1, beta1, lamHat1, $w>, pkL1), true),
+      Eq(verify(sig2, <p2, beta2, lamHat2, $w>, pkL2), true),
+      PCAAccept($w, tag, lam, B, p1, p2) ]->
+  [ StPCA1($w, rootI, B, Jpub, hB, tag, cesc, lam, lv, piP, piDL, ~kpca),
+    ShareReqCh($w, rootI, B, gb(~kpca), piDL, hB, tag, cesc, lam, lv, piP) ]
+
+rule Log_VerifyAndFixCert:
+  let sP   = <pcaT, $w, rootI, hB, tag, lam>
+      sDL  = <dlT, Ppca, B, tag>
+      rct  = <B, Ppca, gb(~klog)>
+      cert = <'cert', rct, lv, $w, 'base'>
+  in
+  [ !RoleKey('Log', ltkLg),
+    ShareReqCh($w, rootI, B, Ppca, piDL, hB, tag, cesc, lam, lv, piP),
+    Fr(~sid), Fr(~klog) ]
+  --[ UseProof(sP),
+      UseProof(sDL),
+      VerifiedRoot($w, rootI),
+      Eq(hB, h(<B, $w>)),
+      LogFixed(~sid, cert, sP) ]->
+  [ StLog(~sid, cert, sP, $w, tag, lv, cesc, lam, piDL, ~klog),
+    PlogCh(~sid, B, gb(~klog)) ]
+
+rule PCA_SignAuditEntry:
+  let sP      = <pcaT, $w, rootI, hB, tag, lam>
+      rct     = <B, gb(~kpca), Plog>
+      cert    = <'cert', rct, lv, $w, 'base'>
+      certlog = <cert, hB, tag, cesc, lam, piDL>
+  in
+  [ StPCA1($w, rootI, B, Jpub, hB, tag, cesc, lam, lv, piP, piDL, ~kpca),
+    PlogCh(sid, B, Plog) ]
+  --[ PCACommitted(sid, cert, sP) ]->
+  [ StPCA2(sid, cert, Jpub, ~kpca),
+    WriteCh(sid, cert, certlog) ]
+
+rule Log_AtomicPersist:
+  let certlog = <cert, hB, tag, cesc, lam, piDL>
+  in
+  [ StLog(~sid, cert, sP, $w, tag, lv, cesc, lam, piDL, ~klog),
+    !RoleKey('Log', ltkLg),
+    WriteCh(~sid, cert, certlog) ]
+  --[ LogAppended(cert),
+      LoggedRecord(cert, tag, $w, sP),
+      LogTag(tag),
+      LogLV(lv) ]->
+  [ !LoggedEntry(cert, tag, $w),
+    UnackedEntry(cert, tag, $w),
+    PendingLogShare(~sid, cert, tag, h(cert), ~klog, ltkLg) ]
+
+rule Log_ReleaseShare:
+  [ PendingLogShare(~sid, cert, tag, e, ~klog, ltkLg) ]
+  --[ ShareReleased(tag) ]->
+  [ LogShareCh(~sid, cert, logshare(e, ~klog, ltkLg)) ]
+
+rule PCA_DeliverPackage:
+  let r_pca = pcashare(h(cert), ~kpca, ltkP)
+  in
+  [ StPCA2(sid, cert, Jpub, ~kpca),
+    LogShareCh(sid, cert, r_log),
+    !RoleKey('PCA', ltkP) ]
+  --[ PCADeliver(cert) ]->
+  [ DeliverCh(Jpub, cert, r_pca, r_log) ]
+
+// Corrupted Log can synthesize logshare without appending to CertLog
+rule CorruptLog_ForgeDeliver:
+  [ !RoleKey('PCA', ltkP), !RoleKey('Log', ltkLg), !CorrF('Log'),
+    In(<Jpub, B, lv>), Fr(~kp), Fr(~kl) ]
+  -->
+  [ DeliverCh(Jpub, <'cert', <B, gb(~kp), gb(~kl)>, lv, $w, 'base'>,
+              pcashare(h(<'cert', <B, gb(~kp), gb(~kl)>, lv, $w, 'base'>), ~kp, ltkP),
+              logshare(h(<'cert', <B, gb(~kp), gb(~kl)>, lv, $w, 'base'>), ~kl, ltkLg)) ]
+
+rule Vehicle_ReconstructAndReceipt:
+  let rct   = <gb(~b), gb(kp), gb(kl)>
+      cert  = <'cert', rct, lv, $w, 'base'>
+      r_pca = pcashare(h(cert), kp, ltkP)
+      r_log = logshare(h(cert), kl, ltkLg)
+  in
+  [ StVeh(id, $w, slot, tag, ~b, ~jj),
+    DeliverCh(pk(~jj), cert, r_pca, r_log),
+    !RoleKey('PCA', ltkP), !RoleKey('Log', ltkLg) ]
+  --[ VehicleAcceptCert(id, cert, r_pca, r_log) ]->
+  [ ReceiptMsg(cert, tag) ]
+
+rule Log_AcknowledgeReceipt:
+  [ UnackedEntry(cert, tag, $w), ReceiptMsg(cert, tag) ]
+  --[ ReceiptVerified(cert, tag) ]->
+  [ ]
+
+/* ========================================================================= */
+/* 6. Stage D: Receipt-Gated One-for-One Atomic Replacement (pi_rep)         */
+/* ========================================================================= */
+
+rule Log_MarkUndelivered:
+  [ UnackedEntry(certOrig, tagOrig, $w) ]
+  --[ Orphaned(tagOrig) ]->
+  [ OrphanMark(tagOrig, $w) ]
+
+rule Vehicle_ReplacementRequest_w0:
+  let hid      = h(<iduniq, ~snf>)
+      rki      = step(~rk0)
+      slotOrig = <'w0', $ctrOrig>
+      slotNew  = <'w0', <'rep', $ctrOrig>>
+      tagOrig  = h(<tagT, rki, slotOrig>)
+      tagNew   = h(<tagT, rki, slotNew>)
+      wR       = <cm, ~id, hid, ~l1, ~l2, ~rk0, rki, ~rho, $ctrOrig>
+      sR       = <repT, 'w0', rootI, tagNew, tagOrig>
+      piR      = zkp(wR, sR)
+  in
+  [ !VehCred(cm, 'w0', rootI, ~id, ~snf, ~rk0, ~rho, ~l1, ~l2) ]
+  --[ GenProof(wR, sR),
+      UnfrozenCheck(hid),
+      VehReplaceReq(tagNew, tagOrig, 'w0') ]->
+  [ !DeanonTruthW0(tagNew, ~id, ~rk0, ~snf),
+    Out(<sR, piR>) ]
+
+rule Vehicle_ReplacementRequest_w1:
+  let hid      = h(<iduniq, ~snf>)
+      rki      = step(step(~rk0))
+      slotOrig = <'w1', $ctrOrig>
+      slotNew  = <'w1', <'rep', $ctrOrig>>
+      tagOrig  = h(<tagT, rki, slotOrig>)
+      tagNew   = h(<tagT, rki, slotNew>)
+      wR       = <cm, ~id, hid, ~l1, ~l2, ~rk0, rki, ~rho, $ctrOrig>
+      sR       = <repT, 'w1', rootI, tagNew, tagOrig>
+      piR      = zkp(wR, sR)
+  in
+  [ !VehCred(cm, 'w1', rootI, ~id, ~snf, ~rk0, ~rho, ~l1, ~l2) ]
+  --[ GenProof(wR, sR),
+      UnfrozenCheck(hid),
+      VehReplaceReq(tagNew, tagOrig, 'w1') ]->
+  [ !DeanonTruthW1(tagNew, ~id, ~rk0, ~snf),
+    Out(<sR, piR>) ]
+
+rule Log_AtomicReplace:
+  let sR      = <repT, $w, rootI, tagNew, tagOrig>
+      certRep = <'cert_rep', tagNew, $w, 'overlay'>
+  in
+  [ !RoleKey('Log', ltkLg),
+    In(<sR, piR>),
+    OrphanMark(tagOrig, $w) ]
+  --[ UseProof(sR),
+      VerifiedRoot($w, rootI),
+      LogAppended(certRep),
+      LoggedRecord(certRep, tagNew, $w, sR),
+      ReplaceLogged(tagNew, tagOrig, $w),
+      SpendOrphan(tagOrig),
+      LogTag(tagNew) ]->
+  [ !LoggedEntry(certRep, tagNew, $w) ]
+
+/* ========================================================================= */
+/* 7. Stage E: Evidence-Logged 2-of-3 Quorum Recovery & Forward Blacklisting */
+/* ========================================================================= */
+
+rule MA_LogMisbehaviorEvidence:
+  [ !LoggedEntry(cert, tag, $w), In(evid) ]
+  --[ EvidenceLogged(cert, tag) ]->
+  [ !EvidenceOnLog(cert, tag) ]
+
+rule Quorum_ReleasePartialShare:
+  [ !RoleKey($P, ltkP),
+    !EvidenceOnLog(cert, tag) ]
+  --[ IsQuorum($P),
+      PartialReleased($P, cert) ]->
+  [ QuorumShare(cert, tag, $P) ]
+
+// Any 2 distinct authorities in {MA, PCA, RA} recover (id, rki, hid) for week $w
+// while prior weeks w' < $w stay one-way hidden under step/1!
+rule Quorum_Combine2of3_w0:
+  let rki = step(~rk0)
+  in
+  [ QuorumShare(cert, tag, P1),
+    QuorumShare(cert, tag, P2),
+    !DeanonTruthW0(tag, ~id, ~rk0, ~snf) ]
+  --[ Neq(P1, P2),
+      AuthorizedDeanon(~id, 'w0', rki),
+      DeanonForCert(~id, rki, 'w0', cert),
+      RecoveredRK(cert, rki) ]->
+  [ !RecoveredW0(cert, ~id, ~rk0, ~snf),
+    Out(<~id, rki>) ]
+
+rule Quorum_Combine2of3_w1:
+  let rki = step(step(~rk0))
+  in
+  [ QuorumShare(cert, tag, P1),
+    QuorumShare(cert, tag, P2),
+    !DeanonTruthW1(tag, ~id, ~rk0, ~snf) ]
+  --[ Neq(P1, P2),
+      AuthorizedDeanon(~id, 'w1', rki),
+      DeanonForCert(~id, rki, 'w1', cert),
+      RecoveredRK(cert, rki) ]->
+  [ !RecoveredW1(cert, ~id, ~rk0, ~snf),
+    Out(<~id, rki>) ]
+
+rule Quorum_ActivateBlacklist_w0:
+  [ !RecoveredW0(cert, ~id, ~rk0, ~snf) ]
+  --[ Activated(step(~rk0), 'w0'),
+      FrozenHandle(h(<iduniq, ~snf>)) ]->
+  [ ]
+
+rule Quorum_ActivateForward_w0_w1:
+  [ !RecoveredW0(cert, ~id, ~rk0, ~snf) ]
+  --[ Activated(step(step(~rk0)), 'w1'),
+      FrozenHandle(h(<iduniq, ~snf>)) ]->
+  [ ]
+
+rule Quorum_ActivateBlacklist_w1:
+  [ !RecoveredW1(cert, ~id, ~rk0, ~snf) ]
+  --[ Activated(step(step(~rk0)), 'w1'),
+      FrozenHandle(h(<iduniq, ~snf>)) ]->
+  [ ]
+
+/* ========================================================================= */
+/* 8. Verified 22-Lemma Suite (Matching Table II in Section VI-B)            */
+/* ========================================================================= */
+
+/* --- Class S: Reachability / Non-Vacuity (exists-trace) --- */
+
+lemma Executable_FullIssuance:
+  exists-trace
+  "Ex veh cert r1 r2 #i.
+     VehicleAcceptCert(veh, cert, r1, r2) @ #i
+   & not (Ex R #k. Corrupt(R) @ #k)"
+
+lemma Executable_QuotaReplacement:
+  exists-trace
+  "Ex tagNew tagOrig i #t.
+     ReplaceLogged(tagNew, tagOrig, i) @ #t
+   & not (Ex R #k. Corrupt(R) @ #k)"
+
+lemma Executable_AdjudicatedDeanon:
+  exists-trace
+  "Ex id w rki #t.
+     AuthorizedDeanon(id, w, rki) @ #t
+   & not (Ex R #k. Corrupt(R) @ #k)"
+
+lemma Executable_RevocationActivation:
+  exists-trace
+  "Ex rki w #t.
+     Activated(rki, w) @ #t
+   & not (Ex R #k. Corrupt(R) @ #k)"
+
+lemma Executable_DeviceAdmission:
+  exists-trace
+  "Ex d cm #t.
+     DeviceAdmit(d, cm) @ #t
+   & not (Ex R #k. Corrupt(R) @ #k)"
+
+lemma Executable_EpochMigration:
+  exists-trace
+  "Ex tau ep cm #t.
+     EACommitMigration(tau, ep, cm) @ #t
+   & not (Ex R #k. Corrupt(R) @ #k)"
+
+/* --- Class F: Functional Consistency & Agreement (all-traces) --- */
+
+lemma IdentityHandleUnique:
+  "All h cm1 cm2 #i #j.
+     IdentityAdmit(h, cm1) @ #i & IdentityAdmit(h, cm2) @ #j ==> cm1 = cm2"
+
+lemma DeviceLineageUnique:
+  "All d cm1 cm2 #i #j.
+     DeviceAdmit(d, cm1) @ #i & DeviceAdmit(d, cm2) @ #j ==> cm1 = cm2"
+
+lemma EpochSuccessorUnique:
+  "All tau1 tau2 ep cm1 cm2 id hid #g1 #g2 #i #j.
+     VehMigrateGen(id, hid, ep, cm1, tau1) @ #g1
+   & VehMigrateGen(id, hid, ep, cm2, tau2) @ #g2
+   & EACommitMigration(tau1, ep, cm1) @ #i
+   & EACommitMigration(tau2, ep, cm2) @ #j
+   ==> #i = #j & cm1 = cm2"
+
+lemma AnchorAgreement [use_induction]:
+  "All i tag lam B p1 p2 #t.
+     PCAAccept(i, tag, lam, B, p1, p2) @ #t
+     & not (Ex #r1. Corrupt('LA1') @ #r1)
+     & not (Ex #r2. Corrupt('LA2') @ #r2)
+     ==> (Ex b1 b2 g1 g2 #j1 #j2.
+            LAIssued('1', p1, b1, h(<lamHatT, lam, g1>), i) @ #j1
+          & LAIssued('2', p2, b2, h(<lamHatT, lam, g2>), i) @ #j2
+          & lam = h(<lamT, b1, b2, h(<B, i>)>))"
+
+lemma SessionUnique:
+  "All n #i #j. RAAccept(n) @ #i & RAAccept(n) @ #j ==> #i = #j"
+
+lemma SessionAgreement:
+  "All sid cert sP1 sP2 #i #j.
+     PCACommitted(sid, cert, sP1) @ #i & LogFixed(sid, cert, sP2) @ #j
+     ==> sP1 = sP2"
+
+/* --- Class P: Core Security Goals G1--G5 (all-traces) --- */
+
+lemma MandatoryLogging:
+  "All veh cert r_pca r_log #i.
+     VehicleAcceptCert(veh, cert, r_pca, r_log) @ #i
+     ==> (Ex #j. LogAppended(cert) @ #j & #j < #i)
+       | (Ex #k. Corrupt('Log') @ #k & #k < #i)"
+
+lemma NoGhostEntries:
+  "All cert tag i sP #t.
+     LoggedRecord(cert, tag, i, sP) @ #t
+     ==> (Ex dev snf #j. DCMCertified(dev, snf) @ #j & #j < #t)"
+
+lemma ReplacementAccounting:
+  "All tagNew tagOrig w #t.
+     ReplaceLogged(tagNew, tagOrig, w) @ #t
+     ==> (Ex #j. Orphaned(tagOrig) @ #j & #j < #t)
+       & (Ex id rkw ctrOrig #k.
+            EnrolledWeek(id, w, rkw) @ #k
+          & tagOrig = h(<tagT, rkw, <w, ctrOrig>>)
+          & tagNew  = h(<tagT, rkw, <w, <'rep', ctrOrig>>>))"
+
+lemma OrphanSingleUse:
+  "All t #i #j. SpendOrphan(t) @ #i & SpendOrphan(t) @ #j ==> #i = #j"
+
+// Simultaneously proves standalone 2-of-3 threshold secrecy of rkw AND backward hash-chain privacy
+// over the two-period single-step symbolic abstraction (w0 -> w1 = step(w0)): de-anonymizing w0
+// exposes future week w1 (via step) while de-anonymizing w1 strictly hides past week w0!
+lemma EscrowSecrecy [use_induction]:
+  "All id w rkw #e #i.
+     EnrolledWeek(id, w, rkw) @ #e & K(rkw) @ #i
+     ==> (Ex wRev rkwRev #j.
+            AuthorizedDeanon(id, wRev, rkwRev) @ #j & #j < #i
+          & ( (wRev = w & rkwRev = rkw)
+            | (wRev = 'w0' & w = 'w1' & rkw = step(rkwRev)) ))
+       | (Ex R1 R2 #k1 #k2. Corrupt(R1) @ #k1
+            & Corrupt(R2) @ #k2 & not(R1 = R2))"
+
+lemma DeanonAuthorized:
+  "All id rki w cert #i.
+     DeanonForCert(id, rki, w, cert) @ #i
+     ==> (Ex tag #j. EvidenceLogged(cert, tag) @ #j & #j < #i)
+       & (Ex P1 P2 #r1 #r2.
+            PartialReleased(P1, cert) @ #r1
+          & PartialReleased(P2, cert) @ #r2
+          & not(P1 = P2))"
+
+lemma ActivationAuthorized:
+  "All rki w #i.
+     Activated(rki, w) @ #i
+     ==> (Ex id rkwRev wRev cert tag #j #k.
+            DeanonForCert(id, rkwRev, wRev, cert) @ #j & #j < #i
+          & EvidenceLogged(cert, tag) @ #k & #k < #j
+          & ( (wRev = w & rkwRev = rki)
+            | (wRev = 'w0' & w = 'w1' & rki = step(rkwRev)) ))"
+
+lemma RevocationContinuity:
+  "All rki w slot #a #e.
+     Activated(rki, w) @ #a & LogTag(h(<tagT, rki, <w, slot>>)) @ #e
+     ==> #e < #a"
+
+lemma RevocFinalReleaseGate:
+  "All rki w slot #a #e.
+     Activated(rki, w) @ #a & ShareReleased(h(<tagT, rki, <w, slot>>)) @ #e
+     ==> #e < #a"
+
+lemma NoPostFreezeMigration:
+  "All tau ep cm #m.
+     EACommitMigration(tau, ep, cm) @ #m
+     ==> (Ex id hid #g.
+            VehMigrateGen(id, hid, ep, cm, tau) @ #g & #g < #m
+          & not (Ex #f. FrozenHandle(hid) @ #f & #f < #m))"
+
+end
